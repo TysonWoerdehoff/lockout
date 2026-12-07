@@ -1,8 +1,8 @@
 // Lockout service worker: makes the app installable and lets it open with bad signal.
 // App files are network-first (so new versions show up right away) with a cached fallback.
 // Game data and video clips always go straight to the network.
-const CACHE = 'lockout-mvpvac0g';
-const SHELL = ['./', 'index.html', 'app.js?v=mvpvac0g', 'styles.css?v=mvpvac0g', 'config.js?v=mvpvac0g', 'manifest.webmanifest', 'icons/icon-192.png'];
+const CACHE = 'lockout-mxciav0i';
+const SHELL = ['./', 'index.html', 'app.js?v=mxciav0i', 'styles.css?v=mxciav0i', 'config.js?v=mxciav0i', 'manifest.webmanifest', 'icons/icon-192.png'];
 
 self.addEventListener('install', (e) => {
   e.waitUntil(caches.open(CACHE).then((c) => c.addAll(SHELL)).then(() => self.skipWaiting()));
@@ -14,9 +14,30 @@ self.addEventListener('activate', (e) => {
   );
 });
 
+self.addEventListener('push', (e) => {
+  let payload = {};
+  try { payload = e.data?.json() || {}; } catch {}
+  e.waitUntil(self.registration.showNotification(payload.title || 'Lockout', {
+    body: payload.body || 'There is an update in your game.',
+    icon: './icons/icon-192.png',
+    badge: './icons/icon-192.png',
+    data: { url: payload.url || '/' },
+  }));
+});
+
+self.addEventListener('notificationclick', (e) => {
+  e.notification.close();
+  const target = new URL(e.notification.data?.url || '/', self.location.origin).href;
+  e.waitUntil(self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then((clients) => {
+    const existing = clients.find((client) => new URL(client.url).origin === self.location.origin);
+    return existing ? existing.navigate(target).then(() => existing.focus()) : self.clients.openWindow(target);
+  }));
+});
+
 self.addEventListener('fetch', (e) => {
   const url = new URL(e.request.url);
   if (e.request.method !== 'GET' || url.origin !== location.origin) return;
+  if (url.pathname.startsWith('/api/')) return; // live local data and clips must never be served from cache
   e.respondWith(
     fetch(e.request)
       .then((res) => {

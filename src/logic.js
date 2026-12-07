@@ -35,14 +35,19 @@ export function setMinuteMs(ms) {
 export const DEFAULT_SETTINGS = {
   size: 5,
   teamCount: 2,
+
   mode: 'classic', // 'classic' | 'points' | 'rush'
   win: { type: 'lines', n: 1 }, // classic only: 'lines' | 'squares' | 'majority'
   target: 0, // points modes: first to N points (0 = no target)
   bingoBonus: 0, // points modes: extra points per completed line
   bounty: { on: false, every: 15 },
   pts: {}, // challenge text -> point value (1 is the default and isn't stored)
+  lockout: true,
   timeLimitMin: 0, // 0 = no limit
   reviewSecs: 30,
+  showTaskPins: true,
+  locationSharingEnabled: false,
+  locationUpdateIntervalMin: 1,
 };
 
 const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
@@ -59,7 +64,9 @@ export function normalizeSettings(s = {}) {
   return {
     size,
     teamCount,
+
     mode: MODES.includes(s.mode) ? s.mode : 'classic',
+    lockout: s.mode === 'rush' ? false : s.lockout !== false,
     win: { type, n },
     target: clamp(int(s.target, 0), 0, 999),
     bingoBonus: clamp(int(s.bingoBonus, 0), 0, 20),
@@ -67,6 +74,9 @@ export function normalizeSettings(s = {}) {
     pts: normPts(s.pts),
     timeLimitMin: clamp(int(s.timeLimitMin, 0), 0, 600),
     reviewSecs: clamp(int(s.reviewSecs, 30), 0, 300),
+    showTaskPins: s.showTaskPins !== false,
+    locationSharingEnabled: s.locationSharingEnabled ?? int(s.opponentLocationIntervalMin, 0) > 0,
+    locationUpdateIntervalMin: clamp(int(s.locationUpdateIntervalMin, int(s.opponentLocationIntervalMin, 1) || 1), 1, 1440),
   };
 }
 
@@ -190,20 +200,21 @@ export function findConditionWinner(active, settings) {
 /** Per-team squares, completed lines, and time of latest claim. */
 export function teamStats(settings, active) {
   const stats = [...Array(settings.teamCount)].map((_, team) => ({ team, squares: 0, lines: 0, lineList: [], lastAt: 0 }));
-  const owner = new Map();
+  const owned = stats.map(() => new Set());
   for (const s of active) {
     const st = stats[s.team];
     if (!st) continue;
-    st.squares++;
+    if (owned[s.team].has(s.square)) continue;
+    owned[s.team].add(s.square);
+    st.squares = owned[s.team].size;
     st.lastAt = Math.max(st.lastAt, ts(s.created_at) || 0);
-    owner.set(s.square, s.team);
   }
   for (const line of boardLines(settings.size)) {
-    const t = owner.get(line[0]);
-    if (t === undefined) continue;
-    if (line.every((q) => owner.get(q) === t)) {
-      stats[t].lines++;
-      stats[t].lineList.push(line);
+    for (const st of stats) {
+      if (line.every((q) => owned[st.team].has(q))) {
+        st.lines++;
+        st.lineList.push(line);
+      }
     }
   }
   return stats;
@@ -266,11 +277,14 @@ export function decide({ game, players, submissions, contests, votes }, now) {
   const active = submissions.filter((s) => s.status === 'active');
   const timeUp = !!game.ends_at && now >= ts(game.ends_at);
 
+
   let candidate = null;
   let reason = null;
   if (!isPointsMode(settings)) {
     const condWinner = findConditionWinner(active, settings);
-    const full = new Set(active.map((s) => s.square)).size >= total;
+    const full = settings.lockout
+      ? new Set(active.map((s) => s.square)).size >= total
+      : [...Array(settings.teamCount)].every((_, team) => new Set(active.filter((s) => s.team === team).map((s) => s.square)).size >= total);
     if (condWinner) {
       candidate = condWinner.team;
       reason = 'condition';
@@ -337,6 +351,7 @@ export function derive(state, now = Date.now()) {
   const settings = sc.settings;
   const active = submissions.filter((s) => s.status === 'active');
   const owner = new Map();
+
   for (const [q, cs] of sc.bySquare) owner.set(q, cs[0].sub);
   const claimBySub = new Map(sc.claims.map((c) => [c.sub.id, c]));
   const contestBySub = new Map(contests.map((c) => [c.submission_id, c]));
@@ -435,7 +450,7 @@ export function computeBounties(game, settings, subs, contestBySub, now) {
   const endsAt = game.ends_at ? ts(game.ends_at) : Infinity;
   const limit = game.finished_at ? Math.min(now, ts(game.finished_at)) : now;
   const total = game.board.length;
-  const rush = settings.mode === 'rush';
+  const rush = settings.mode === 'rush' || !settings.lockout;
   const list = [];
   const maxK = Math.min(500, Math.floor((limit - start) / F));
   for (let k = 1; k <= maxK; k++) {
@@ -477,7 +492,7 @@ export function scoreGame(game, submissions = [], contests = [], now = Date.now(
   const settings = normalizeSettings(game?.settings);
   const board = game?.board || [];
   const pointsMode = isPointsMode(settings);
-  const rush = settings.mode === 'rush';
+  const rush = settings.mode === 'rush' || !settings.lockout;
   const contestBySub = new Map(contests.map((c) => [c.submission_id, c]));
   const subs = submissions.filter((s) => s.team != null && s.team >= 0 && s.team < settings.teamCount && s.square < board.length);
   const bounty = computeBounties(game, settings, subs, contestBySub, now);

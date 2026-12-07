@@ -1,10 +1,11 @@
 import { html, useState, useEffect, useRef, useMemo } from './h.js';
-import { backend, startGame, toast, go, CLIENT_ID } from './core.js';
+
+import { backend, startGame, disbandGame, toast, go, CLIENT_ID } from './core.js';
 import { normalizeSettings, teamInfo, parseChallenges, describeWin, randomTeams, MAX_TEAMS, MODE_INFO, isPointsMode, pointsFor, POINT_MAX, BOUNTY_EVERY, BONUS_OPTIONS } from './logic.js';
-import { store } from './util.js';
+import { store, forgetGame } from './util.js';
 import { PACKS } from './packs.js';
 import { Icon } from './icons.js';
-import { Seg, Stepper, Sheet, TeamDot, Switch, PointChip } from './ui.js';
+import { Seg, Stepper, Sheet, TeamDot, Switch, PointChip, ConfirmSheet, ThemeToggle } from './ui.js';
 import { RULES } from './home.js';
 
 export function shareInvite(game) {
@@ -24,6 +25,8 @@ export function Lobby({ data, me, refresh }) {
   const isHost = game.host_id === CLIENT_ID;
   const host = players.find((p) => p.client_id === game.host_id);
   const [rules, setRules] = useState(false);
+  const [confirmAction, setConfirmAction] = useState(null);
+  const [confirmBusy, setConfirmBusy] = useState(false);
   const [, bump] = useState(0);
 
   // Optimistic settings so quick taps don't overwrite each other while a save is in flight.
@@ -71,15 +74,37 @@ export function Lobby({ data, me, refresh }) {
   }
 
   async function takeHost() {
-    if (!confirm('Become the host of this game?')) return;
     await backend.update('games', { host_id: CLIENT_ID }, { id: game.id });
     refresh();
   }
 
   async function leave() {
-    if (!confirm('Leave this game?')) return;
-    await backend.remove('players', { id: me.id });
-    go(null);
+    setConfirmAction('leave');
+  }
+
+  async function confirmActionNow() {
+    setConfirmBusy(true);
+    try {
+      if (confirmAction === 'leave') {
+        await backend.remove('players', { id: me.id });
+        go(null);
+      } else if (confirmAction === 'host') await takeHost();
+      else if (confirmAction === 'disband') {
+        const removed = await disbandGame(game);
+        if (!removed) {
+          toast('This lobby has already started or was removed.', { kind: 'bad' });
+          refresh();
+          return;
+        }
+        forgetGame(game.code);
+        go(null);
+      }
+      setConfirmAction(null);
+    } catch (e) {
+      toast(e.message || 'Could not complete that action', { kind: 'bad' });
+    } finally {
+      setConfirmBusy(false);
+    }
   }
 
   const teams = [...Array(settings.teamCount)].map((_, i) => ({
@@ -134,14 +159,21 @@ export function Lobby({ data, me, refresh }) {
 
     <div class="lobby-foot">
       <button class="link-btn" onClick=${() => setRules(true)}>How to play</button>
-      ${!isHost && html`<button class="link-btn" onClick=${takeHost}>Host gone? Take over</button>`}
+      ${isHost && html`<button class="link-btn danger" onClick=${() => setConfirmAction('disband')}>Disband lobby</button>`}
+      ${!isHost && html`<button class="link-btn" onClick=${() => setConfirmAction('host')}>Host gone? Take over</button>`}
       <button class="link-btn danger" onClick=${leave}>Leave game</button>
     </div>
     ${!isHost &&
     html`<div class="dock">
       <div class="waiting"><span class="pulse"></span> Waiting for ${host?.name || 'the host'} to start…</div>
     </div>`}
+    <${ThemeToggle} className="theme-dock" />
     <${Sheet} open=${rules} onClose=${() => setRules(false)} title="How to play">${RULES}</${Sheet}>
+    <${ConfirmSheet} open=${!!confirmAction} onClose=${() => !confirmBusy && setConfirmAction(null)}
+      onConfirm=${confirmActionNow} busy=${confirmBusy} danger=${confirmAction !== 'host'}
+      title=${confirmAction === 'leave' ? 'Leave game?' : confirmAction === 'host' ? 'Take over as host?' : 'Disband lobby?'}
+      message=${confirmAction === 'leave' ? 'You will leave this lobby. You can rejoin with the game code.' : confirmAction === 'host' ? 'You will become the new host of this lobby.' : 'This deletes the lobby and removes every player from it.'}
+      confirmLabel=${confirmAction === 'leave' ? 'Leave game' : confirmAction === 'host' ? 'Take over' : 'Disband lobby'} />
   </main>`;
 }
 
@@ -155,11 +187,14 @@ function SettingsCard({ settings, isHost, save }) {
       <dl class="facts">
         <div><dt>Mode</dt><dd>${info.label}</dd></div>
         <div><dt>Board</dt><dd>${settings.size}×${settings.size}</dd></div>
+        <div><dt>Lockout</dt><dd>${settings.lockout ? 'On' : 'Off'}</dd></div>
         <div><dt>To win</dt><dd>${describeWin(settings)}</dd></div>
         ${pm && html`<div><dt>Bingo bonus</dt><dd>${settings.bingoBonus ? `+${settings.bingoBonus} per bingo` : 'Off'}</dd></div>`}
         ${pm && html`<div><dt>Bounties</dt><dd>${settings.bounty.on ? `Every ${settings.bounty.every} min` : 'Off'}</dd></div>`}
         <div><dt>Time limit</dt><dd>${settings.timeLimitMin ? `${settings.timeLimitMin} min` : 'None'}</dd></div>
         <div><dt>Review window</dt><dd>${settings.reviewSecs}s</dd></div>
+        <div><dt>Completed task pins</dt><dd>${settings.showTaskPins ? 'Shown' : 'Hidden'}</dd></div>
+        <div><dt>Location sharing</dt><dd>${settings.locationSharingEnabled ? `Every ${settings.locationUpdateIntervalMin} min` : 'Off'}</dd></div>
       </dl>
       <p class="hint">${info.blurb}</p>
     </section>`;
@@ -173,13 +208,19 @@ function SettingsCard({ settings, isHost, save }) {
         options=${[3, 4, 5, 6, 7].map((n) => ({ value: n, label: `${n}×${n}` }))} />
     </div>
     <div class="field">
+
       <span class="label">Game mode</span>
       <${Seg} value=${settings.mode} onChange=${(v) => save({ mode: v })}
         options=${Object.entries(MODE_INFO).map(([value, m]) => ({ value, label: m.label }))} />
       <p class="hint">${info.blurb}</p>
     </div>
-    ${!pm &&
-    html`<div class="field">
+    ${settings.mode !== 'rush' && html`<div class="field">
+      <span class="label">Lockout</span>
+      <${Seg} value=${settings.lockout} onChange=${(v) => save({ lockout: v })}
+        options=${[{ value: true, label: 'On' }, { value: false, label: 'Off' }]} />
+      <p class="hint">${settings.lockout ? 'First team to submit owns each square.' : 'Each team can submit once per square and challenge other teams’ clips.'}</p>
+    </div>`}
+    ${!pm && html`<div class="field">
       <span class="label">To win</span>
       <${Seg} value=${w.type} onChange=${(v) => save({ win: { type: v, n: v === 'squares' ? Math.min(10, total) : 1 } })}
         options=${[{ value: 'lines', label: 'Bingo' }, { value: 'squares', label: 'Squares' }, { value: 'majority', label: 'Majority' }]} />
@@ -226,6 +267,21 @@ function SettingsCard({ settings, isHost, save }) {
       <${Seg} value=${settings.reviewSecs} onChange=${(v) => save({ reviewSecs: v })}
         options=${[{ value: 15, label: '15s' }, { value: 30, label: '30s' }, { value: 60, label: '60s' }, { value: 120, label: '2m' }]} />
     </div>
+    <div class="field">
+      <span class="label">Completed task pins</span>
+      <${Seg} value=${settings.showTaskPins} onChange=${(v) => save({ showTaskPins: v })}
+        options=${[{ value: true, label: 'Show' }, { value: false, label: 'Hide' }]} />
+    </div>
+    <div class="field">
+      <span class="label">Location sharing for this game</span>
+      <${Seg} value=${settings.locationSharingEnabled} onChange=${(v) => save({ locationSharingEnabled: v })}
+        options=${[{ value: true, label: 'On' }, { value: false, label: 'Off' }]} />
+      ${settings.locationSharingEnabled && html`<label class="location-interval">Update interval in minutes
+        <input type="number" min="1" max="1440" step="1" value=${settings.locationUpdateIntervalMin}
+          onChange=${(e) => save({ locationUpdateIntervalMin: Math.max(1, Math.min(1440, Math.round(Number(e.currentTarget.value) || 1))) })} />
+      </label>`}
+      <p class="hint">When enabled, players are asked for browser location permission. Teammate locations update about every 10 seconds; opponents update at the interval above.</p>
+    </div>
   </section>`;
 }
 
@@ -236,6 +292,7 @@ function ChallengesCard({ game, settings, isHost, refresh, data, save }) {
   const [draft, setDraft] = useState(() => (game.challenges || []).join('\n'));
   const [packsOpen, setPacksOpen] = useState(false);
   const [starting, setStarting] = useState(false);
+  const [clearConfirm, setClearConfirm] = useState(false);
   const saveTimer = useRef();
   const parsed = useMemo(() => parseChallenges(draft), [draft]);
   const saved = store.get('packs', []);
@@ -339,7 +396,7 @@ function ChallengesCard({ game, settings, isHost, refresh, data, save }) {
     <div class="row wrap">
       <button class="btn ghost small" onClick=${() => setPacksOpen(true)}>+ Add a pack</button>
       <button class="btn ghost small" onClick=${savePack} disabled=${!parsed.length}>Save as pack</button>
-      ${draft && html`<button class="btn ghost small" onClick=${() => confirm('Clear all challenges?') && update('')}>Clear</button>`}
+      ${draft && html`<button class="btn ghost small" onClick=${() => setClearConfirm(true)}>Clear</button>`}
     </div>
     <div class="dock">
       ${short > 0
@@ -367,5 +424,8 @@ function ChallengesCard({ game, settings, isHost, refresh, data, save }) {
         )}
       </div>
     </${Sheet}>
+    <${ConfirmSheet} open=${clearConfirm} onClose=${() => setClearConfirm(false)} title="Clear challenges?"
+      message="Remove all challenges from this lobby?" confirmLabel="Clear challenges" danger
+      onConfirm=${() => { setClearConfirm(false); update(''); }} />
   </section>`;
 }

@@ -1,6 +1,14 @@
 import { html, useState, useEffect, useRef } from './h.js';
 import { bus, useMedia, backend } from './core.js';
 import { Icon } from './icons.js';
+import { getTheme, setTheme } from './util.js';
+
+export function ThemeToggle({ className = '' }) {
+  const [theme, updateTheme] = useState(getTheme);
+  const next = theme === 'dark' ? 'light' : 'dark';
+  return html`<button class=${`theme-toggle ${className}`} type="button" aria-label=${`Switch to ${next} mode`} title=${`Switch to ${next} mode`}
+    onClick=${() => updateTheme(setTheme(next))}><${theme === 'dark' ? Icon.sun : Icon.moon} size=${17} /></button>`;
+}
 
 export function Sheet({ open, onClose, children, title, tall }) {
   useEffect(() => {
@@ -27,6 +35,16 @@ export function Sheet({ open, onClose, children, title, tall }) {
       </div>
     </div>
   `;
+}
+
+export function ConfirmSheet({ open, onClose, onConfirm, title, message, confirmLabel = 'Confirm', danger = false, busy = false }) {
+  return html`<${Sheet} open=${open} onClose=${onClose} title=${title}>
+    <p>${message}</p>
+    <div class="row">
+      <button class="btn ghost grow" onClick=${onClose} disabled=${busy}>Cancel</button>
+      <button class=${`btn grow ${danger ? 'danger' : ''}`} onClick=${onConfirm} disabled=${busy}>${busy ? 'Working…' : confirmLabel}</button>
+    </div>
+  </${Sheet}>`;
 }
 
 export function Toaster() {

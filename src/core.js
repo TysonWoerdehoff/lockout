@@ -1,12 +1,15 @@
 import { useState, useEffect, useRef, useCallback } from './h.js';
 import { supabaseBackend } from './backend-supabase.js';
 import { mockBackend } from './backend-mock.js';
+import { localBackend } from './backend-local.js';
 import { createUploader } from './uploads.js';
-import { MOCK, store, clientId, makeCode, extFor, rememberGame } from './util.js';
+
+import { store, clientId, makeCode, extFor, rememberGame } from './util.js';
 import { DEFAULT_SETTINGS, normalizeSettings, makeBoard, fillTeams, currentLeader } from './logic.js';
 
 const cfg = window.LOCKOUT_CONFIG || {};
-export const backend = MOCK ? mockBackend() : cfg.supabaseUrl && cfg.supabaseKey ? supabaseBackend(cfg) : null;
+const MODE = window.LOCKOUT_MODE || 'supabase';
+export const backend = MODE === 'local' ? localBackend() : MODE === 'mock' ? mockBackend() : cfg.supabaseUrl && cfg.supabaseKey ? supabaseBackend(cfg) : null;
 export const CLIENT_ID = clientId();
 
 // --- tiny event bus ---
@@ -103,9 +106,17 @@ export function useGameData(code) {
         const [players, submissions, contests, votes] = await Promise.all(
           ['players', 'submissions', 'contests', 'votes'].map((t) => backend.select(t, { game_id: gameId }))
         );
+        const messages = await backend.select('messages', { game_id: gameId }).catch((error) => {
+          console.warn('Game messages are unavailable; apply the latest setup.sql to enable chat.', error);
+          return [];
+        });
+        const locations = await backend.select('locations', { game_id: gameId }, { orderBy: 'created_at', ascending: false, limit: 10000 }).catch((error) => {
+          console.warn('Location data is unavailable; loading the game without map history.', error);
+          return [];
+        });
         if (!alive || my < applied) return;
         applied = my;
-        setState({ loading: false, game, players, submissions, contests, votes, online: true, at: Date.now() });
+        setState({ loading: false, game, players, submissions, contests, votes, locations, messages, online: true, at: Date.now() });
       } catch (e) {
         console.warn('fetch failed', e);
         if (alive) setState((s) => ({ ...s, loading: false, online: false, error: e.message || String(e) }));
@@ -216,9 +227,17 @@ export async function startGame(data, challenges, liveSettings) {
 
 export async function claimSquare(data, me, square, rec) {
   const { game } = data;
-  const row = { game_id: game.id, square, team: me.team, player_id: me.id, status: 'active' };
-  // Rush: each team gets its own "lane" per square, so several teams can claim it (needs the lane column).
-  if (normalizeSettings(game.settings).mode === 'rush') row.lane = me.team;
+
+  const settings = normalizeSettings(game.settings);
+  const latest = store.get(`map:last-location:${game.id}:${me.id}`);
+  const fresh = latest && Date.now() - latest.at <= 120000 && Number.isFinite(+latest.latitude) && Number.isFinite(+latest.longitude);
+  const location = game.settings?.locationSharingEnabled && fresh ? latest : null;
+  const row = {
+    game_id: game.id, square, team: me.team, player_id: me.id, status: 'active', lockout: settings.lockout,
+    task_latitude: location ? +location.latitude : null,
+    task_longitude: location ? +location.longitude : null,
+  };
+  if (settings.mode === 'rush' || !settings.lockout) row.lane = me.team;
   const r = await backend.insert('submissions', row);
   if (r.conflict) return { conflict: true };
   const id = r.data.id;
@@ -233,6 +252,13 @@ export async function claimSquare(data, me, square, rec) {
     attempts: 0,
   });
   return { ok: true, id };
+}
+
+export async function disbandGame(game) {
+  const [current] = await backend.select('games', { id: game.id, status: 'lobby' });
+  if (!current) return false;
+  await backend.remove('games', { id: game.id, status: 'lobby' });
+  return true;
 }
 
 export async function openContest(data, me, sub, reason) {
